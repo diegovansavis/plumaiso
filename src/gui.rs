@@ -17,7 +17,10 @@ use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const VERSAO: &str = "1.1";
+const VERSAO_COMPLETA: &str = env!("CARGO_PKG_VERSION");
+fn versao_curta() -> &'static str {
+    VERSAO_COMPLETA.strip_suffix(".0").unwrap_or(VERSAO_COMPLETA)
+}
 const MANIFESTO: &str =
     "https://github.com/diegovansavis/plumaiso/releases/latest/download/manifest.json";
 
@@ -49,6 +52,7 @@ const ID_APLICAR_DIF: i32 = 143;
 const ID_ATIVAR: i32 = 144;
 const WM_LIDO: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
+const WM_ATUALIZACAO: u32 = WM_APP + 3;
 
 struct Estado {
     plano: Plano,
@@ -64,6 +68,8 @@ struct Estado {
 
 static ESTADO: Mutex<Option<Estado>> = Mutex::new(None);
 static JANELA: Mutex<isize> = Mutex::new(0);
+static ATUALIZACAO_PENDENTE: Mutex<Option<Atualizacao>> = Mutex::new(None);
+static ULTIMO_ERRO_ATUALIZACAO: Mutex<String> = Mutex::new(String::new());
 
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -91,9 +97,9 @@ fn log_erro(msg: &str) {
 fn limpar_log_se_atualizou() {
     let marcador = pasta_dados().join("versao.txt");
     let anterior = std::fs::read_to_string(&marcador).unwrap_or_default();
-    if anterior.trim() != VERSAO {
+    if anterior.trim() != VERSAO_COMPLETA {
         let _ = std::fs::remove_file(pasta_dados().join("log-erros.txt"));
-        let _ = std::fs::write(marcador, VERSAO);
+        let _ = std::fs::write(marcador, VERSAO_COMPLETA);
     }
 }
 
@@ -503,66 +509,192 @@ unsafe fn exportar(hwnd: HWND) {
     });
 }
 
+fn registrar_erro_atualizacao(msg: &str) {
+    // Falha de checagem nao some em silencio, mas tambem nao repete a
+    // mesma linha no log a cada 30 segundos.
+    let mut ultimo = ULTIMO_ERRO_ATUALIZACAO.lock().unwrap();
+    if *ultimo != msg {
+        *ultimo = msg.to_string();
+        drop(ultimo);
+        log_erro(&format!("Atualizacao: {msg}"));
+    }
+}
+
+fn buscar_manifesto() -> Result<Atualizacao, String> {
+    // A 1.0 montava a URL concatenando texto dentro do PowerShell sem
+    // parenteses: o "+" virava argumento solto, o comando falhava e o
+    // erro era engolido, entao o aviso nunca aparecia. Agora quem busca
+    // e o curl.exe do proprio Windows, com cada argumento separado, sem
+    // shell no meio; o manifesto e lido como JSON de verdade.
+    let carimbo = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let url = format!("{MANIFESTO}?check={carimbo}");
+    let saida = Command::new("curl.exe")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--max-time",
+            "15",
+            "-H",
+            "Cache-Control: no-cache",
+            "-H",
+            "User-Agent: PlumaISO",
+            &url,
+        ])
+        .output()
+        .map_err(|e| format!("nao consegui iniciar a checagem: {e}"))?;
+    if !saida.status.success() {
+        let detalhe = String::from_utf8_lossy(&saida.stderr).trim().to_string();
+        return Err(if detalhe.is_empty() {
+            format!("checagem falhou ({})", saida.status)
+        } else {
+            format!("checagem falhou: {detalhe}")
+        });
+    }
+    ler_manifesto_atualizacao(&String::from_utf8_lossy(&saida.stdout))
+}
+
 fn verificar_atualizacao(hwnd: HWND) {
     let janela = hwnd.0 as isize;
     std::thread::spawn(move || loop {
-        let hwnd = HWND(janela as *mut core::ffi::c_void);
-        let script = format!(
-            "$m = Invoke-RestMethod -Uri '{MANIFESTO}?check=' + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -Headers @{{'Cache-Control'='no-cache'}} -TimeoutSec 15; \"$($m.version)|$($m.notes)\""
-        );
-        if let Ok(saida) = ps(&script) {
-            let mut partes = saida.trim().splitn(2, '|');
-            let versao = partes.next().unwrap_or("").trim().to_string();
-            let notas = partes.next().unwrap_or("").trim().to_string();
-            if !versao.is_empty() && versao != format!("{VERSAO}.0") && versao != VERSAO {
-                unsafe {
-                    let titulo = wide("Atualização do PlumaISO");
-                    let msg = wide(&format!(
-                        "Versão {versao} disponível.\n\n{notas}\n\nAtualizar agora? Sem atualizar o programa fecha."
-                    ));
-                    let r = MessageBoxW(
-                        Some(hwnd), PCWSTR(msg.as_ptr()), PCWSTR(titulo.as_ptr()),
-                        MB_OKCANCEL | MB_ICONINFORMATION,
-                    );
-                    if r == IDOK {
-                        atualizar();
-                    } else {
-                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        match buscar_manifesto() {
+            Ok(manifesto) => {
+                if versao_mais_nova(VERSAO_COMPLETA, &manifesto.version) {
+                    *ATUALIZACAO_PENDENTE.lock().unwrap() = Some(manifesto);
+                    // O aviso abre na janela principal (thread da tela),
+                    // nao numa thread escondida atras do programa.
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(janela as *mut core::ffi::c_void)),
+                            WM_ATUALIZACAO,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
                     }
+                    return;
                 }
-                return;
             }
+            Err(erro) => registrar_erro_atualizacao(&erro),
         }
         std::thread::sleep(std::time::Duration::from_secs(30));
     });
 }
 
-fn atualizar() {
-    // Baixa so arquivos novos do manifesto, confere SHA-256 e troca o exe.
+unsafe fn mostrar_atualizacao(hwnd: HWND) {
+    let Some(manifesto) = ATUALIZACAO_PENDENTE.lock().unwrap().take() else {
+        return;
+    };
+    // Se estava minimizado na bandeja, volta para a frente: aviso de
+    // atualizacao nao fica escondido.
+    bandeja(hwnd, false);
+    let _ = ShowWindow(hwnd, SW_RESTORE);
+    let _ = SetForegroundWindow(hwnd);
+    let titulo = wide("Atualização do PlumaISO");
+    let msg = wide(&format!(
+        "Versão {} disponível.\n\n{}\n\nClique em OK para atualizar agora. O PlumaISO fecha, troca só o arquivo novo e reabre sozinho na versão nova.",
+        manifesto.version, manifesto.notes.trim()
+    ));
+    // Sem Cancelar e sem Depois: o unico caminho e atualizar agora.
+    let _ = MessageBoxW(
+        Some(hwnd),
+        PCWSTR(msg.as_ptr()),
+        PCWSTR(titulo.as_ptr()),
+        MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+    );
+    definir(hwnd, 130, "Baixando a atualização e conferindo o arquivo novo...");
+    match atualizar() {
+        Ok(()) => {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        Err(erro) => {
+            registrar_erro_atualizacao(&erro);
+            let titulo = wide("Atualização do PlumaISO");
+            let msg = wide(&format!(
+                "Não consegui atualizar agora: {erro}\n\nConfira a internet e abra o PlumaISO de novo para tentar outra vez. O programa vai fechar sem atualizar."
+            ));
+            let _ = MessageBoxW(
+                Some(hwnd),
+                PCWSTR(msg.as_ptr()),
+                PCWSTR(titulo.as_ptr()),
+                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+            );
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn atualizar() -> Result<(), String> {
+    // Baixa so arquivos novos do manifesto, confere tamanho e SHA-256
+    // antes de fechar; a troca espera este processo sair, guarda copia
+    // do exe atual e restaura se a troca falhar, reabrindo o programa.
     let pasta = pasta_dados().join("atualizacao");
-    let _ = std::fs::create_dir_all(&pasta);
-    let exe = std::env::current_exe().unwrap_or_default();
+    std::fs::create_dir_all(&pasta).map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let pid = std::process::id();
+    let carimbo = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let script = format!(
         r#"$ErrorActionPreference='Stop'
-$m = Invoke-RestMethod -Uri '{MANIFESTO}' -Headers @{{'Cache-Control'='no-cache'}}
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$hdr = @{{'Cache-Control'='no-cache'; 'User-Agent'='PlumaISO'}}
+$manifestUrl = '{MANIFESTO}?check={carimbo}'
+$m = $null
+for ($i = 1; $i -le 3 -and $null -eq $m; $i++) {{
+  try {{ $m = Invoke-RestMethod -Uri $manifestUrl -Headers $hdr -TimeoutSec 20 }} catch {{ if ($i -eq 3) {{ throw }}; Start-Sleep -Milliseconds 800 }}
+}}
 foreach ($f in $m.files) {{
   $dst = Join-Path '{pasta}' $f.name
-  Invoke-WebRequest -Uri $f.url -OutFile $dst -UseBasicParsing
-  if ((Get-FileHash $dst -Algorithm SHA256).Hash.ToLower() -ne $f.sha256.ToLower()) {{ throw 'integridade' }}
+  $ok = $false
+  for ($i = 1; $i -le 3 -and -not $ok; $i++) {{
+    try {{
+      Invoke-WebRequest -Uri $f.url -OutFile $dst -Headers $hdr -UseBasicParsing -TimeoutSec 60
+      if ((Get-Item $dst).Length -ne [int64]$f.size) {{ throw 'tamanho nao conferiu' }}
+      if ((Get-FileHash $dst -Algorithm SHA256).Hash.ToLower() -ne ([string]$f.sha256).ToLower()) {{ throw 'integridade nao conferiu' }}
+      $ok = $true
+    }} catch {{ if ($i -eq 3) {{ throw }}; Start-Sleep -Milliseconds 800 }}
+  }}
 }}
-Start-Sleep -Milliseconds 800
-Copy-Item (Join-Path '{pasta}' 'plumaiso.exe') '{exe}' -Force
-Start-Process '{exe}'
 "#,
         pasta = pasta.to_string_lossy().replace('\'', "''"),
+    );
+    ps(&script)?;
+    let troca = format!(
+        r#"$ErrorActionPreference='Stop'
+$exe = '{exe}'
+$novo = Join-Path '{pasta}' 'plumaiso.exe'
+$reserva = Join-Path '{pasta}' 'plumaiso-anterior.exe'
+$log = Join-Path '{dados}' 'log-erros.txt'
+try {{ Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue }} catch {{}}
+try {{
+  Copy-Item $exe $reserva -Force
+  $trocado = $false
+  for ($i = 1; $i -le 20 -and -not $trocado; $i++) {{
+    try {{ Copy-Item $novo $exe -Force; $trocado = $true }} catch {{ Start-Sleep -Milliseconds 500 }}
+  }}
+  if (-not $trocado) {{ throw 'nao consegui trocar o executavel' }}
+}} catch {{
+  try {{ Add-Content -LiteralPath $log -Value ("Atualizacao: " + $_.Exception.Message) }} catch {{}}
+  try {{ if (Test-Path $reserva) {{ Copy-Item $reserva $exe -Force }} }} catch {{}}
+}}
+Start-Process $exe
+"#,
+        pasta = pasta.to_string_lossy().replace('\'', "''"),
+        dados = pasta_dados().to_string_lossy().replace('\'', "''"),
         exe = exe.to_string_lossy().replace('\'', "''"),
     );
-    let caminho = pasta.join("atualizar.ps1");
-    let _ = std::fs::write(&caminho, script);
-    let _ = Command::new("powershell.exe")
+    let caminho = pasta.join("trocar.ps1");
+    std::fs::write(&caminho, troca).map_err(|e| e.to_string())?;
+    Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &caminho.to_string_lossy()])
-        .spawn();
-    std::process::exit(0);
+        .spawn()
+        .map_err(|e| format!("nao consegui iniciar a troca do arquivo: {e}"))?;
+    Ok(())
 }
 
 unsafe fn comparar_isos(hwnd: HWND) {
@@ -679,7 +811,7 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 foto_modificada: None,
                 diferencas: Vec::new(),
             });
-            rotulo(hwnd, &format!("PlumaISO  v{VERSAO}"), 24, 14, 300, 34, 120);
+            rotulo(hwnd, &format!("PlumaISO  v{}", versao_curta()), 24, 14, 300, 34, 120);
             let titulo = controle(hwnd, 120);
             let _ = SendMessageW(titulo, WM_SETFONT, Some(WPARAM(fonte(20, 700).0 as usize)), Some(LPARAM(1)));
             rotulo(hwnd, "ISO original do Windows (nunca é alterada):", 24, 54, 500, 24, 121);
@@ -862,6 +994,10 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             LRESULT(0)
         }
+        WM_ATUALIZACAO => {
+            mostrar_atualizacao(hwnd);
+            LRESULT(0)
+        }
         WM_LIDO => {
             let combo = controle(hwnd, ID_INDICE);
             let _ = SendMessageW(combo, CB_RESETCONTENT, None, None);
@@ -961,7 +1097,7 @@ pub fn run() {
             lpszClassName: classe,
             ..Default::default()
         });
-        let titulo = wide(&format!("PlumaISO v{VERSAO}"));
+        let titulo = wide(&format!("PlumaISO v{}", versao_curta()));
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(), classe, PCWSTR(titulo.as_ptr()),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,

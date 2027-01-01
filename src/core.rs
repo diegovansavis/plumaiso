@@ -4,6 +4,51 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Atualizacao publicada no manifesto da release mais nova.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Atualizacao {
+    pub version: String,
+    #[serde(default)]
+    pub notes: String,
+}
+
+fn numeros_versao(versao: &str) -> Option<Vec<u64>> {
+    let limpa = versao.trim().trim_start_matches('v');
+    if limpa.is_empty() {
+        return None;
+    }
+    limpa
+        .split('.')
+        .map(|parte| parte.parse::<u64>().ok())
+        .collect()
+}
+
+/// Compara por numero, nao por texto: 1.10 e mais nova que 1.9, e
+/// manifesto igual ou mais velho nunca vira aviso de atualizacao.
+pub fn versao_mais_nova(atual: &str, publicada: &str) -> bool {
+    let (Some(atual), Some(publicada)) = (numeros_versao(atual), numeros_versao(publicada)) else {
+        return false;
+    };
+    let tamanho = atual.len().max(publicada.len());
+    for i in 0..tamanho {
+        let a = atual.get(i).copied().unwrap_or(0);
+        let p = publicada.get(i).copied().unwrap_or(0);
+        if p != a {
+            return p > a;
+        }
+    }
+    false
+}
+
+pub fn ler_manifesto_atualizacao(json: &str) -> Result<Atualizacao, String> {
+    let atualizacao: Atualizacao =
+        serde_json::from_str(json).map_err(|e| format!("manifesto invalido: {e}"))?;
+    if numeros_versao(&atualizacao.version).is_none() {
+        return Err("manifesto sem versao valida".into());
+    }
+    Ok(atualizacao)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Acao {
     Manter,
@@ -982,6 +1027,22 @@ pub fn ler_arquivos(saida: &str) -> Vec<String> {
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn atualizacao_compara_versao_e_le_manifesto() {
+        assert!(versao_mais_nova("1.0.0", "1.1.0"));
+        assert!(versao_mais_nova("1.9", "1.10.0"));
+        assert!(!versao_mais_nova("1.1.0", "1.1"));
+        assert!(!versao_mais_nova("1.2.0", "1.1.9"));
+        assert!(!versao_mais_nova("1.0.0", "lixo"));
+        let m = ler_manifesto_atualizacao(
+            r#"{"version":"1.2.0","notes":"1. Correcao","files":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.version, "1.2.0");
+        assert!(m.notes.contains("Correcao"));
+        assert!(ler_manifesto_atualizacao("{}").is_err());
+    }
 
     #[test]
     fn indices_en_e_pt() {
