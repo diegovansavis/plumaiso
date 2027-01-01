@@ -1,0 +1,6 @@
+target/
+Installer/publish/
+Installer/Output/
+Assets/app.ico
+Assets/app.png
+*.iso
