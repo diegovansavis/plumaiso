@@ -94,6 +94,7 @@ struct Estado {
     diferencas: Vec<Diferenca>,
     filtro: String,
     visiveis: Vec<usize>,
+    ultimo_erro: Option<String>,
 }
 
 static ESTADO: Mutex<Option<Estado>> = Mutex::new(None);
@@ -164,7 +165,12 @@ unsafe fn controle(hwnd: HWND, id: i32) -> HWND {
 
 unsafe fn definir(hwnd: HWND, id: i32, valor: &str) {
     let v = wide(valor);
-    let _ = SetWindowTextW(controle(hwnd, id), PCWSTR(v.as_ptr()));
+    let c = controle(hwnd, id);
+    let _ = SetWindowTextW(c, PCWSTR(v.as_ptr()));
+    // Rotulo transparente nao apaga o texto antigo sozinho: sem
+    // repintar pai e controle, titulo/detalhe ficam sobrepostos.
+    let _ = InvalidateRect(Some(hwnd), None, true);
+    let _ = InvalidateRect(Some(c), None, true);
 }
 
 /// Status no rodape e selo no topo, sempre juntos.
@@ -435,8 +441,13 @@ unsafe fn aplicar_acao(hwnd: HWND, acao: Acao) {
 }
 
 fn ps(script: &str) -> Result<String, String> {
+    // Console em UTF-8: sem isso o DISM em portugues devolve acento
+    // quebrado ("Índice" ilegivel) e a leitura acha zero indices.
+    let script_utf8 = format!(
+        "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding; {script}"
+    );
     let saida = Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script_utf8])
         .output()
         .map_err(|e| e.to_string())?;
     let texto = String::from_utf8_lossy(&saida.stdout).to_string();
@@ -472,7 +483,7 @@ try {{
   $arq = "$letra`:\sources\install.wim"
   if (-not (Test-Path $arq)) {{ $arq = "$letra`:\sources\install.esd" }}
   if (-not (Test-Path $arq)) {{ throw 'install.wim/esd nao encontrado' }}
-  dism /Get-WimInfo /WimFile:$arq
+  dism /English /Get-WimInfo /WimFile:$arq
 }} finally {{ Dismount-DiskImage -ImagePath '{iso_esc}' | Out-Null }}
 "#
     );
@@ -531,13 +542,13 @@ try {{
   if ($LASTEXITCODE -ne 0) {{ throw "Montar imagem somente leitura falhou ($LASTEXITCODE)" }}
   try {{
     Write-Output '===APPS==='
-    dism /Image:'{mount_esc}' /Get-ProvisionedAppxPackages
+    dism /English /Image:'{mount_esc}' /Get-ProvisionedAppxPackages
     Write-Output '===RECURSOS==='
-    dism /Image:'{mount_esc}' /Get-Features
+    dism /English /Image:'{mount_esc}' /Get-Features
     Write-Output '===CAPACIDADES==='
-    dism /Image:'{mount_esc}' /Get-Capabilities
+    dism /English /Image:'{mount_esc}' /Get-Capabilities
     Write-Output '===PACOTES==='
-    dism /Image:'{mount_esc}' /Get-Packages
+    dism /English /Image:'{mount_esc}' /Get-Packages
     Copy-Item '{mount_esc}\Windows\System32\config\SYSTEM' '{hives_esc}\SYSTEM' -Force
     Copy-Item '{mount_esc}\Windows\System32\config\SOFTWARE' '{hives_esc}\SOFTWARE' -Force
     Copy-Item '{mount_esc}\Users\Default\NTUSER.DAT' '{hives_esc}\DEFAULT' -Force
@@ -568,7 +579,11 @@ try {{
     itens.extend(ler_capacidades(&parte_saida(&saida, "CAPACIDADES")));
     itens.extend(ler_pacotes(&parte_saida(&saida, "PACOTES")));
     itens.extend(ler_servicos(&parte_saida(&saida, "SERVICOS")));
+    let lidos = itens.len();
     itens.extend(ajustes_padrao());
+    if lidos == 0 {
+        return Err("DISM nao devolveu aplicativos, recursos, componentes, pacotes nem servicos dessa ISO. Nada foi comparado.".into());
+    }
     Ok(Foto {
         indices,
         itens,
@@ -906,14 +921,21 @@ unsafe fn comparar_isos(hwnd: HWND) {
             e.ocupado = false;
             match resultado {
                 Ok((original, modificada, difs)) => {
+                    e.ultimo_erro = None;
                     e.indices = original.indices.clone();
                     e.plano.indice = indice_preferido(&original.indices);
+                    // Categorias mostram a ISO original lida, nao vazio.
+                    e.plano.itens = original.itens.clone();
                     e.foto_original = Some(original);
                     e.foto_modificada = Some(modificada);
                     e.diferencas = difs;
                     e.categoria = Categoria::Comparacao;
                 }
-                Err(erro) => log_erro(&format!("Comparacao falhou: {}", erro.chars().take(300).collect::<String>())),
+                Err(erro) => {
+                    log_erro(&format!("Comparacao falhou: {}", erro.chars().take(300).collect::<String>()));
+                    e.ultimo_erro = Some(erro);
+                    e.diferencas.clear();
+                }
             }
         }
         drop(estado);
@@ -1344,6 +1366,7 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 diferencas: Vec::new(),
                 filtro: String::new(),
                 visiveis: Vec::new(),
+            ultimo_erro: None,
             });
             rotulo_fonte(hwnd, &format!("PlumaISO  v{}", versao_curta()), 120, 20, 700);
             rotulo(hwnd, "Editor de ISO do Windows", 150);
@@ -1452,6 +1475,7 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                             e.ocupado = false;
                             match resultado {
                                 Ok(foto) => {
+                                    e.ultimo_erro = None;
                                     e.indices = foto.indices.clone();
                                     e.plano.indice = indice_preferido(&foto.indices);
                                     let itens = foto.itens.clone();
@@ -1468,7 +1492,10 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                                         e.categoria = Categoria::Aplicativo;
                                     }
                                 }
-                                Err(erro) => log_erro(&format!("Leitura falhou: {}", erro.chars().take(300).collect::<String>())),
+                                Err(erro) => {
+                                    log_erro(&format!("Leitura falhou: {}", erro.chars().take(300).collect::<String>()));
+                                    e.ultimo_erro = Some(erro);
+                                }
                             }
                         }
                         drop(estado);
@@ -1585,7 +1612,11 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let _ = SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(escolhido)), None);
             }
             atualizar_lista(hwnd);
-            if wp.0 == 1 {
+            let erro = ESTADO.lock().unwrap().as_ref().and_then(|e| e.ultimo_erro.clone());
+            if let Some(erro) = erro {
+                definir(hwnd, ID_DETALHE, &format!("Nao consegui ler a ISO.\n{erro}"));
+                definir_status(hwnd, "Leitura falhou. Veja o detalhe acima e o Log de erros. Nada dentro das ISOs foi alterado.", "Erro na leitura");
+            } else if wp.0 == 1 {
                 let n = ESTADO.lock().unwrap().as_ref().map(|e| e.diferencas.len()).unwrap_or(0);
                 definir_status(
                     hwnd,

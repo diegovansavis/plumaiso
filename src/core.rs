@@ -246,7 +246,12 @@ pub fn ler_indices(saida: &str) -> Vec<Indice> {
     let mut out = Vec::new();
     for bloco in saida.split("\r\n\r\n").flat_map(|b| b.split("\n\n")) {
         let c = campos(bloco);
-        let num = pega(&c, &["index", "índice", "indice"]);
+        // DISM em portugues pode chegar com acento quebrado pela
+        // codificacao do console: "Índice" vira lixo + "ndice".
+        let num = c.iter()
+            .find(|(k, _)| k == "index" || k.contains("ndice"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
         if let Ok(numero) = num.parse::<u32>() {
             out.push(Indice {
                 numero,
@@ -1052,6 +1057,9 @@ mod testes {
         assert_eq!(v[1].nome, "Windows 11 Pro");
         let pt = "Índice : 3\nNome : Windows 11 Pro\nTamanho : 16 GB\n";
         assert_eq!(ler_indices(pt)[0].numero, 3);
+        // Acento quebrado pela codificacao do console do Windows.
+        let quebrado = "\u{fffd}ndice : 6\nNome : Windows 11 Pro\nTamanho : 16 GB\n";
+        assert_eq!(ler_indices(quebrado)[0].numero, 6);
     }
 
     #[test]
