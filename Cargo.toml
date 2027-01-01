@@ -1,0 +1,15 @@
+[package]
+name = "plumaiso"
+version = "1.0.0"
+edition = "2021"
+description = "Editor executivo de ISOs do Windows 11 com modificacoes em 1 clique, pasta $OEM$ e geracao segura sem alterar a ISO original."
+license = "MIT"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+winres = "0.1"
