@@ -1,5 +1,5 @@
-1. PlumaISO 1.2 corrige o aviso de atualização que não aparecia: a checagem falhava em silêncio e o programa nunca avisava da versão nova.
-2. Agora ele reconhece atualização sozinho ao abrir e com o programa aberto, conferindo a cada 30 segundos, inclusive minimizado na bandeja.
-3. O aviso abre na frente, sem Cancelar e sem Depois: clique em OK para atualizar agora, baixando só o arquivo novo, conferindo tamanho e integridade, e reabrindo sozinho.
-4. Se a troca do arquivo falhar, ele restaura o programa anterior e registra o erro no log, sem deixar o PlumaISO quebrado.
-5. Quem ficou na 1.0 ou na 1.1 sem aviso: baixe o instalador pequeno de novo uma vez só, ele instala direto a versão mais nova.
+1. Interface nova do PlumaISO, profissional: barra lateral de etapas (Comparação, Aplicativos, Recursos, Componentes, Pacotes, Serviços e Ajustes) com a quantidade de itens de cada uma.
+2. Cartões da ISO original e da ISO modificada no topo, com Comparar ISOs em destaque e selo de somente leitura: nada dentro das ISOs é alterado.
+3. Lista com selos coloridos (Ativar verde, Desativar amarelo, Remover vermelho, Manter neutro; diferenças removido, desativado, ativado, modificado e adicionado), busca na lista e detalhe com risco embaixo.
+4. Botões grandes Ativar, Desativar, Remover e Manter, Aplicar diferenças na original e Gerar ISO nova em destaque na barra lateral.
+5. Janela nítida em qualquer escala do monitor, redimensionável sem quebrar o layout, com faixa de progresso enquanto lê, compara ou gera.
