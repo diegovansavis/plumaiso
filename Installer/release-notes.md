@@ -1,5 +1,5 @@
-1. PlumaISO 1.0: abre a ISO original do Windows e lê índices, aplicativos, recursos, componentes, pacotes e serviços.
-2. Botões Manter, Desativar e Remover com risco explicado em cada item.
-3. Integra drivers (também no boot), atualizações .msu/.cab e pasta OEM com os programas do Diego.
-4. Instalação automática com conta local e sem conta Microsoft, se você marcar.
-5. Exporta ISO nova inicializável sem alterar a ISO original. Preset salvo, bandeja e log só de erros.
+1. PlumaISO 1.1: compara a ISO original com a sua ISO modificada, sem alterar nada dentro das duas.
+2. Lê a original primeiro (tudo como a Microsoft entregou) e depois a modificada, mostrando o que foi removido, desativado, ativado ou modificado.
+3. Botão Aplicar diferenças repete as mesmas mudanças no plano da ISO original nova, incluindo edição única, pasta OEM e instalação automática detectadas.
+4. Estado real de cada item aparece na lista, e o botão Ativar liga recurso que estava desativado, como SMB1 e .NET 3.5.
+5. Leitura somente leitura: ISO montada sem escrita e registro lido de cópia temporária.

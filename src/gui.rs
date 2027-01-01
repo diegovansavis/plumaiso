@@ -17,7 +17,7 @@ use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const VERSAO: &str = "1.0";
+const VERSAO: &str = "1.1";
 const MANIFESTO: &str =
     "https://github.com/diegovansavis/plumaiso/releases/latest/download/manifest.json";
 
@@ -42,6 +42,11 @@ const ID_AUTOMATICA: i32 = 117;
 const ID_USUARIO: i32 = 118;
 const ID_LOG: i32 = 119;
 const ID_CAT_BASE: i32 = 200;
+const ID_ISO_MOD: i32 = 140;
+const ID_ABRIR_MOD: i32 = 141;
+const ID_COMPARAR: i32 = 142;
+const ID_APLICAR_DIF: i32 = 143;
+const ID_ATIVAR: i32 = 144;
 const WM_LIDO: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
 
@@ -50,7 +55,11 @@ struct Estado {
     indices: Vec<Indice>,
     categoria: Categoria,
     iso: String,
+    iso_modificada: String,
     ocupado: bool,
+    foto_original: Option<Foto>,
+    foto_modificada: Option<Foto>,
+    diferencas: Vec<Diferenca>,
 }
 
 static ESTADO: Mutex<Option<Estado>> = Mutex::new(None);
@@ -156,10 +165,10 @@ unsafe fn check(pai: HWND, texto_: &str, x: i32, y: i32, wdt: i32, id: i32, valo
     );
 }
 
-fn categorias() -> [Categoria; 6] {
+fn categorias() -> [Categoria; 7] {
     [
         Categoria::Aplicativo, Categoria::Recurso, Categoria::Capacidade,
-        Categoria::Pacote, Categoria::Servico, Categoria::Ajuste,
+        Categoria::Pacote, Categoria::Servico, Categoria::Ajuste, Categoria::Comparacao,
     ]
 }
 
@@ -168,13 +177,22 @@ unsafe fn atualizar_lista(hwnd: HWND) {
     let _ = SendMessageW(lista, LB_RESETCONTENT, None, None);
     let estado = ESTADO.lock().unwrap();
     if let Some(e) = estado.as_ref() {
+        if e.categoria == Categoria::Comparacao {
+            for d in &e.diferencas {
+                let v = wide(&format!("[{}] {} — original: {} | modificada: {}", d.tipo.rotulo(), d.nome, d.original, d.modificada));
+                let _ = SendMessageW(lista, LB_ADDSTRING, None, Some(LPARAM(v.as_ptr() as isize)));
+            }
+            definir(hwnd, 130, &format!("{} diferença(s) entre a ISO original e a modificada. Clique em Aplicar diferenças para repetir na original.", e.diferencas.len()));
+            return;
+        }
         for item in e.plano.itens.iter().filter(|i| i.categoria == e.categoria) {
             let marca = match item.acao {
                 Acao::Manter => "● Manter   ",
                 Acao::Desativar => "◐ Desativar",
                 Acao::Remover => "○ Remover  ",
+                Acao::Ativar => "◑ Ativar   ",
             };
-            let v = wide(&format!("{marca}  {}", item.nome));
+            let v = wide(&format!("{marca}  {}  [{}]", item.nome, item.estado));
             let _ = SendMessageW(lista, LB_ADDSTRING, None, Some(LPARAM(v.as_ptr() as isize)));
         }
         definir(hwnd, 130, &e.plano.resumo());
@@ -189,6 +207,12 @@ unsafe fn detalhe_selecionado(hwnd: HWND) {
     }
     let estado = ESTADO.lock().unwrap();
     if let Some(e) = estado.as_ref() {
+        if e.categoria == Categoria::Comparacao {
+            if let Some(d) = e.diferencas.get(sel as usize) {
+                definir(hwnd, 131, &format!("[{}] {}\n{}: original = {} | modificada = {}\nAo aplicar: {}", d.tipo.rotulo(), d.nome, d.categoria.rotulo(), d.original, d.modificada, d.acao.rotulo()));
+            }
+            return;
+        }
         let itens: Vec<&Item> = e.plano.itens.iter().filter(|i| i.categoria == e.categoria).collect();
         if let Some(item) = itens.get(sel as usize) {
             definir(
@@ -241,12 +265,23 @@ fn ps(script: &str) -> Result<String, String> {
     }
 }
 
-fn ler_imagem(iso: String, indice: u32) -> Result<(Vec<Indice>, Vec<Item>), String> {
-    let trabalho = pasta_dados().join("leitura");
-    let mount = trabalho.join("mount");
-    let _ = std::fs::create_dir_all(&mount);
-    let iso_esc = iso.replace('\'', "''");
-    let mount_esc = mount.to_string_lossy().replace('\'', "''");
+fn parte_saida(saida: &str, nome: &str) -> String {
+    let marca = format!("==={nome}===");
+    let Some(inicio) = saida.find(&marca) else { return String::new() };
+    let resto = &saida[inicio + marca.len()..];
+    match resto.find("===") {
+        Some(fim) => resto[..fim].to_string(),
+        None => resto.to_string(),
+    }
+}
+
+fn montar_iso(iso: &str) -> String {
+    iso.replace('\'', "''")
+}
+
+/// Le so os indices (edicoes) da ISO, somente leitura.
+fn ler_indices_iso(iso: &str) -> Result<Vec<Indice>, String> {
+    let iso_esc = montar_iso(iso);
     let script = format!(
         r#"$ErrorActionPreference='Stop'
 $img = Mount-DiskImage -ImagePath '{iso_esc}' -PassThru -Access ReadOnly
@@ -255,9 +290,63 @@ try {{
   $arq = "$letra`:\sources\install.wim"
   if (-not (Test-Path $arq)) {{ $arq = "$letra`:\sources\install.esd" }}
   if (-not (Test-Path $arq)) {{ throw 'install.wim/esd nao encontrado' }}
-  Write-Output '===INDICES==='
   dism /Get-WimInfo /WimFile:$arq
+}} finally {{ Dismount-DiskImage -ImagePath '{iso_esc}' | Out-Null }}
+"#
+    );
+    let indices = ler_indices(&ps(&script)?);
+    if indices.is_empty() {
+        return Err("Não achei índices nessa ISO. Confira se é ISO do Windows.".into());
+    }
+    Ok(indices)
+}
+
+fn indice_preferido(indices: &[Indice]) -> u32 {
+    indices
+        .iter()
+        .find(|i| i.nome.to_lowercase().contains("pro") && !i.nome.to_lowercase().contains("pro for"))
+        .or_else(|| indices.first())
+        .map(|i| i.numero)
+        .unwrap_or(1)
+}
+
+/// Foto completa de uma ISO, somente leitura: a ISO nunca e alterada,
+/// a imagem monta com /ReadOnly e os hives sao copiados antes de ler.
+fn ler_foto(iso: &str) -> Result<Foto, String> {
+    let indices = ler_indices_iso(iso)?;
+    let indice = indice_preferido(&indices);
+    let trabalho = pasta_dados().join("leitura");
+    let mount = trabalho.join("mount");
+    let hives = trabalho.join("hives");
+    let _ = std::fs::create_dir_all(&mount);
+    let _ = std::fs::create_dir_all(&hives);
+    let iso_esc = montar_iso(iso);
+    let mount_esc = mount.to_string_lossy().replace('\'', "''");
+    let hives_esc = hives.to_string_lossy().replace('\'', "''");
+    let mut sondas = String::new();
+    for (rotulo, hive, caminho, valor) in sondas_registro() {
+        sondas.push_str(&format!(
+            "$v = (Get-ItemProperty 'HKLM:\\PlumaFoto{hive}\\{caminho}' -Name '{valor}' -ErrorAction SilentlyContinue).'{valor}'; if ($null -eq $v) {{ '{rotulo}|(sem valor)' }} else {{ \"{rotulo}|$v\" }}\n"
+        ));
+    }
+    let script = format!(
+        r#"$ErrorActionPreference='Stop'
+$img = Mount-DiskImage -ImagePath '{iso_esc}' -PassThru -Access ReadOnly
+try {{
+  $letra = ($img | Get-Volume).DriveLetter
+  $arq = "$letra`:\sources\install.wim"
+  if (-not (Test-Path $arq)) {{ $arq = "$letra`:\sources\install.esd" }}
+  Write-Output '===ARQUIVOS==='
+  foreach ($rel in @('autounattend.xml','sources\autounattend.xml','sources\install.wim','sources\install.esd','sources\boot.wim')) {{
+    $f = Join-Path "$letra`:\" $rel
+    if (Test-Path $f) {{ "$rel ($([math]::Round((Get-Item $f).Length/1MB)) MB)" }}
+  }}
+  $oem = "$letra`:\sources\`$OEM`$"
+  if (Test-Path $oem) {{
+    Get-ChildItem $oem -Recurse -File | ForEach-Object {{ 'sources\$OEM$\' + $_.FullName.Substring($oem.Length + 1) }}
+  }}
   dism /Mount-Image /ImageFile:$arq /Index:{indice} /MountDir:'{mount_esc}' /ReadOnly | Out-Null
+  if ($LASTEXITCODE -ne 0) {{ throw "Montar imagem somente leitura falhou ($LASTEXITCODE)" }}
   try {{
     Write-Output '===APPS==='
     dism /Image:'{mount_esc}' /Get-ProvisionedAppxPackages
@@ -267,46 +356,50 @@ try {{
     dism /Image:'{mount_esc}' /Get-Capabilities
     Write-Output '===PACOTES==='
     dism /Image:'{mount_esc}' /Get-Packages
-    Write-Output '===SERVICOS==='
-    reg load HKLM\PlumaLeitura '{mount_esc}\Windows\System32\config\SYSTEM' | Out-Null
+    Copy-Item '{mount_esc}\Windows\System32\config\SYSTEM' '{hives_esc}\SYSTEM' -Force
+    Copy-Item '{mount_esc}\Windows\System32\config\SOFTWARE' '{hives_esc}\SOFTWARE' -Force
+    Copy-Item '{mount_esc}\Users\Default\NTUSER.DAT' '{hives_esc}\DEFAULT' -Force
+    reg load HKLM\PlumaFotoSYSTEM '{hives_esc}\SYSTEM' | Out-Null
+    reg load HKLM\PlumaFotoSOFTWARE '{hives_esc}\SOFTWARE' | Out-Null
+    reg load HKLM\PlumaFotoDEFAULT '{hives_esc}\DEFAULT' | Out-Null
     try {{
-      Get-ChildItem 'HKLM:\PlumaLeitura\ControlSet001\Services' | ForEach-Object {{
+      Write-Output '===SERVICOS==='
+      Get-ChildItem 'HKLM:\PlumaFotoSYSTEM\ControlSet001\Services' | ForEach-Object {{
         $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
         if ($null -ne $p.Start) {{ "$($_.PSChildName)|$($p.Start)|$($p.DisplayName)" }}
       }}
-    }} finally {{ reg unload HKLM\PlumaLeitura | Out-Null }}
+      Write-Output '===REGISTRO==='
+{sondas}    }} finally {{
+      reg unload HKLM\PlumaFotoDEFAULT 2>$null | Out-Null
+      reg unload HKLM\PlumaFotoSOFTWARE 2>$null | Out-Null
+      reg unload HKLM\PlumaFotoSYSTEM 2>$null | Out-Null
+      Remove-Item '{hives_esc}\SYSTEM','{hives_esc}\SOFTWARE','{hives_esc}\DEFAULT' -Force -ErrorAction SilentlyContinue
+    }}
   }} finally {{ dism /Unmount-Image /MountDir:'{mount_esc}' /Discard | Out-Null }}
 }} finally {{ Dismount-DiskImage -ImagePath '{iso_esc}' | Out-Null }}
 "#
     );
     let saida = ps(&script)?;
-    let parte = |nome: &str| -> String {
-        let marca = format!("==={nome}===");
-        let Some(inicio) = saida.find(&marca) else { return String::new() };
-        let resto = &saida[inicio + marca.len()..];
-        match resto.find("===") {
-            Some(fim) => resto[..fim].to_string(),
-            None => resto.to_string(),
-        }
-    };
-    let indices = ler_indices(&parte("INDICES"));
     let mut itens = Vec::new();
-    itens.extend(ler_apps(&parte("APPS")));
-    itens.extend(ler_recursos(&parte("RECURSOS")));
-    itens.extend(ler_capacidades(&parte("CAPACIDADES")));
-    itens.extend(ler_pacotes(&parte("PACOTES")));
-    itens.extend(ler_servicos(&parte("SERVICOS")));
+    itens.extend(ler_apps(&parte_saida(&saida, "APPS")));
+    itens.extend(ler_recursos(&parte_saida(&saida, "RECURSOS")));
+    itens.extend(ler_capacidades(&parte_saida(&saida, "CAPACIDADES")));
+    itens.extend(ler_pacotes(&parte_saida(&saida, "PACOTES")));
+    itens.extend(ler_servicos(&parte_saida(&saida, "SERVICOS")));
     itens.extend(ajustes_padrao());
-    if indices.is_empty() {
-        return Err("Não achei índices nessa ISO. Confira se é ISO original do Windows.".into());
-    }
-    Ok((indices, itens))
+    Ok(Foto {
+        indices,
+        itens,
+        arquivos: ler_arquivos(&parte_saida(&saida, "ARQUIVOS")),
+        registro: ler_registro(&parte_saida(&saida, "REGISTRO")),
+    })
 }
 
 unsafe fn coletar_plano(hwnd: HWND) {
     let mut estado = ESTADO.lock().unwrap();
     if let Some(e) = estado.as_mut() {
         e.iso = texto(controle(hwnd, ID_ISO));
+        e.iso_modificada = texto(controle(hwnd, ID_ISO_MOD));
         e.plano.pasta_drivers = texto(controle(hwnd, ID_DRIVERS));
         e.plano.pasta_atualizacoes = texto(controle(hwnd, ID_ATUALIZACOES));
         e.plano.pasta_oem = texto(controle(hwnd, ID_OEM));
@@ -472,6 +565,86 @@ Start-Process '{exe}'
     std::process::exit(0);
 }
 
+unsafe fn comparar_isos(hwnd: HWND) {
+    coletar_plano(hwnd);
+    let (iso, iso_mod) = {
+        let mut estado = ESTADO.lock().unwrap();
+        match estado.as_mut() {
+            Some(e) if !e.ocupado => {
+                e.ocupado = true;
+                (e.iso.clone(), e.iso_modificada.clone())
+            }
+            _ => return,
+        }
+    };
+    if iso.trim().is_empty() || iso_mod.trim().is_empty() {
+        if let Some(e) = ESTADO.lock().unwrap().as_mut() { e.ocupado = false; }
+        aviso(hwnd, "PlumaISO", "Escolha a ISO original e a ISO modificada primeiro.");
+        return;
+    }
+    definir(hwnd, 130, "Lendo a ISO original primeiro (somente leitura), depois a modificada...");
+    let janela = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let resultado = (|| -> Result<(Foto, Foto, Vec<Diferenca>), String> {
+            let original = ler_foto(&iso)?;
+            let modificada = ler_foto(&iso_mod)?;
+            let difs = comparar(&original, &modificada);
+            Ok((original, modificada, difs))
+        })();
+        let mut estado = ESTADO.lock().unwrap();
+        if let Some(e) = estado.as_mut() {
+            e.ocupado = false;
+            match resultado {
+                Ok((original, modificada, difs)) => {
+                    e.indices = original.indices.clone();
+                    e.plano.indice = indice_preferido(&original.indices);
+                    e.foto_original = Some(original);
+                    e.foto_modificada = Some(modificada);
+                    e.diferencas = difs;
+                    e.categoria = Categoria::Comparacao;
+                }
+                Err(erro) => log_erro(&format!("Comparacao falhou: {}", erro.chars().take(300).collect::<String>())),
+            }
+        }
+        drop(estado);
+        unsafe {
+            let _ = PostMessageW(Some(HWND(janela as *mut core::ffi::c_void)), WM_LIDO, WPARAM(1), LPARAM(0));
+        }
+    });
+}
+
+unsafe fn aplicar_diferencas_gui(hwnd: HWND) {
+    let ok = {
+        let mut estado = ESTADO.lock().unwrap();
+        match estado.as_mut() {
+            Some(e) => match (&e.foto_original, &e.foto_modificada) {
+                (Some(original), Some(modificada)) => {
+                    let difs = e.diferencas.clone();
+                    aplicar_diferencas(&mut e.plano, original, modificada, &difs);
+                    e.categoria = Categoria::Aplicativo;
+                    true
+                }
+                _ => false,
+            },
+            None => false,
+        }
+    };
+    if !ok {
+        aviso(hwnd, "PlumaISO", "Compare as ISOs primeiro, depois aplique as diferenças.");
+        return;
+    }
+    // Reflete OEM/automatica detectados nas caixas da tela.
+    let (script, automatica, so_indice) = {
+        let estado = ESTADO.lock().unwrap();
+        estado.as_ref().map(|e| (e.plano.usar_script_diego, e.plano.automatica.ativa, e.plano.manter_so_indice)).unwrap_or((false, false, true))
+    };
+    for (id, valor) in [(ID_SCRIPT, script), (ID_AUTOMATICA, automatica), (ID_SO_INDICE, so_indice)] {
+        let _ = SendMessageW(controle(hwnd, id), BM_SETCHECK, Some(WPARAM(if valor { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize)), None);
+    }
+    atualizar_lista(hwnd);
+    definir(hwnd, 131, "Diferenças aplicadas no plano da ISO original. Confira as categorias e clique em Exportar ISO nova quando quiser gerar.");
+}
+
 unsafe fn bandeja(hwnd: HWND, adicionar: bool) {
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -500,7 +673,11 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 indices: Vec::new(),
                 categoria: Categoria::Aplicativo,
                 iso: String::new(),
+                iso_modificada: String::new(),
                 ocupado: false,
+                foto_original: None,
+                foto_modificada: None,
+                diferencas: Vec::new(),
             });
             rotulo(hwnd, &format!("PlumaISO  v{VERSAO}"), 24, 14, 300, 34, 120);
             let titulo = controle(hwnd, 120);
@@ -509,18 +686,23 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             campo(hwnd, 24, 80, 700, ID_ISO);
             botao(hwnd, "Abrir ISO", 736, 76, 150, ID_ABRIR_ISO);
             botao(hwnd, "Ler imagem", 898, 76, 170, ID_LER);
-            rotulo(hwnd, "Índice (edição):", 24, 124, 160, 24, 122);
-            criar(hwnd, w!("COMBOBOX"), "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0, 190, 120, 420, 300, ID_INDICE);
-            check(hwnd, "Só este índice na ISO nova", 630, 124, 260, ID_SO_INDICE, true);
+            rotulo(hwnd, "ISO modificada (para comparar, também nunca é alterada):", 24, 118, 560, 24, 127);
+            campo(hwnd, 24, 142, 700, ID_ISO_MOD);
+            botao(hwnd, "Abrir modificada", 736, 138, 150, ID_ABRIR_MOD);
+            botao(hwnd, "Comparar ISOs", 898, 138, 170, ID_COMPARAR);
+            rotulo(hwnd, "Índice (edição):", 24, 188, 160, 24, 122);
+            criar(hwnd, w!("COMBOBOX"), "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0, 190, 184, 420, 300, ID_INDICE);
+            check(hwnd, "Só este índice na ISO nova", 630, 188, 260, ID_SO_INDICE, true);
             for (i, cat) in categorias().iter().enumerate() {
-                botao(hwnd, cat.rotulo(), 24, 170 + i as i32 * 52, 190, ID_CAT_BASE + i as i32);
+                botao(hwnd, cat.rotulo(), 24, 224 + i as i32 * 46, 190, ID_CAT_BASE + i as i32);
             }
-            criar(hwnd, w!("LISTBOX"), "", LBS_NOTIFY as u32 | WS_VSCROLL.0 | WS_BORDER.0, 230, 170, 838, 300, ID_LISTA);
-            botao(hwnd, "Manter", 230, 482, 160, ID_MANTER);
-            botao(hwnd, "Desativar", 406, 482, 160, ID_DESATIVAR);
-            botao(hwnd, "Remover", 582, 482, 160, ID_REMOVER);
-            rotulo(hwnd, "Dois cliques num item troca Manter → Desativar → Remover.", 758, 492, 320, 24, 123);
-            rotulo(hwnd, "", 230, 530, 838, 64, 131);
+            criar(hwnd, w!("LISTBOX"), "", LBS_NOTIFY as u32 | WS_VSCROLL.0 | WS_BORDER.0, 230, 224, 838, 240, ID_LISTA);
+            botao(hwnd, "Manter", 230, 476, 130, ID_MANTER);
+            botao(hwnd, "Desativar", 368, 476, 130, ID_DESATIVAR);
+            botao(hwnd, "Remover", 506, 476, 130, ID_REMOVER);
+            botao(hwnd, "Ativar", 644, 476, 130, ID_ATIVAR);
+            botao(hwnd, "Aplicar diferenças", 782, 476, 286, ID_APLICAR_DIF);
+            rotulo(hwnd, "", 230, 526, 838, 64, 131);
             rotulo(hwnd, "Drivers (.inf, pasta):", 24, 604, 190, 24, 124);
             campo(hwnd, 220, 600, 470, ID_DRIVERS);
             check(hwnd, "Drivers também no boot", 706, 604, 250, ID_DRIVERS_BOOT, true);
@@ -535,10 +717,10 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             rotulo(hwnd, "", 24, 724, 700, 40, 130);
             botao(hwnd, "Salvar preset", 736, 720, 150, ID_PRESET_SALVAR);
             botao(hwnd, "Abrir preset", 898, 720, 170, ID_PRESET_ABRIR);
-            botao(hwnd, "Exportar ISO nova", 898, 170 + 6 * 52, 170, ID_EXPORTAR);
+            botao(hwnd, "Exportar ISO nova", 24, 224 + 7 * 46, 190, ID_EXPORTAR);
             botao(hwnd, "Log de erros", 24, 720, 150, ID_LOG);
             atualizar_lista(hwnd);
-            definir(hwnd, 130, "Abra a ISO original e clique em Ler imagem. Tudo que você marcar entra só na ISO nova.");
+            definir(hwnd, 130, "Abra a ISO original e a modificada e clique em Comparar ISOs. Nada dentro das ISOs é alterado.");
             verificar_atualizacao(hwnd);
             LRESULT(0)
         }
@@ -553,12 +735,12 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 ID_LER => {
                     coletar_plano(hwnd);
-                    let (iso, indice) = {
+                    let iso = {
                         let mut estado = ESTADO.lock().unwrap();
                         match estado.as_mut() {
                             Some(e) if !e.ocupado => {
                                 e.ocupado = true;
-                                (e.iso.clone(), e.plano.indice)
+                                e.iso.clone()
                             }
                             _ => return LRESULT(0),
                         }
@@ -571,13 +753,16 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     definir(hwnd, 130, "Lendo a imagem com o DISM... pode demorar alguns minutos.");
                     let janela = hwnd.0 as isize;
                     std::thread::spawn(move || {
-                        let resultado = ler_imagem(iso, indice);
+                        let resultado = ler_foto(&iso);
                         let mut estado = ESTADO.lock().unwrap();
                         if let Some(e) = estado.as_mut() {
                             e.ocupado = false;
                             match resultado {
-                                Ok((indices, itens)) => {
-                                    e.indices = indices;
+                                Ok(foto) => {
+                                    e.indices = foto.indices.clone();
+                                    e.plano.indice = indice_preferido(&foto.indices);
+                                    let itens = foto.itens.clone();
+                                    e.foto_original = Some(foto);
                                     // Preserva escolhas ja feitas pelo nome.
                                     let antigas: std::collections::HashMap<String, Acao> =
                                         e.plano.itens.iter().map(|i| (i.nome.clone(), i.acao)).collect();
@@ -597,6 +782,14 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         }
                     });
                 }
+                ID_ABRIR_MOD => {
+                    if let Some(caminho) = escolher_arquivo(hwnd, "ISO do Windows\0*.iso\0", false) {
+                        definir(hwnd, ID_ISO_MOD, &caminho);
+                    }
+                }
+                ID_COMPARAR => comparar_isos(hwnd),
+                ID_APLICAR_DIF => aplicar_diferencas_gui(hwnd),
+                ID_ATIVAR => aplicar_acao(hwnd, Acao::Ativar),
                 ID_MANTER => aplicar_acao(hwnd, Acao::Manter),
                 ID_DESATIVAR => aplicar_acao(hwnd, Acao::Desativar),
                 ID_REMOVER => aplicar_acao(hwnd, Acao::Remover),
@@ -659,7 +852,7 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         detalhe_selecionado(hwnd);
                     }
                 }
-                _ if (ID_CAT_BASE..ID_CAT_BASE + 6).contains(&id) => {
+                _ if (ID_CAT_BASE..ID_CAT_BASE + 7).contains(&id) => {
                     if let Some(e) = ESTADO.lock().unwrap().as_mut() {
                         e.categoria = categorias()[(id - ID_CAT_BASE) as usize];
                     }
@@ -684,7 +877,12 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             drop(estado);
             atualizar_lista(hwnd);
-            definir(hwnd, 130, "Imagem lida. Marque Manter, Desativar ou Remover e depois Exportar ISO nova.");
+            if wp.0 == 1 {
+                let n = ESTADO.lock().unwrap().as_ref().map(|e| e.diferencas.len()).unwrap_or(0);
+                definir(hwnd, 130, &format!("Comparação pronta: {n} diferença(s). Nada dentro das ISOs foi alterado. Clique em Aplicar diferenças para repetir na original."));
+            } else {
+                definir(hwnd, 130, "Imagem lida. Marque Manter, Desativar, Remover ou Ativar e depois Exportar ISO nova.");
+            }
             LRESULT(0)
         }
         WM_SIZE => {
@@ -723,7 +921,7 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 
 unsafe fn desenhar_pilula(di: &DRAWITEMSTRUCT) {
-    let primario = di.CtlID == ID_EXPORTAR as u32 || di.CtlID == ID_LER as u32;
+    let primario = di.CtlID == ID_EXPORTAR as u32 || di.CtlID == ID_LER as u32 || di.CtlID == ID_COMPARAR as u32 || di.CtlID == ID_APLICAR_DIF as u32;
     let fundo = CreateSolidBrush(COLORREF(0x002B2118));
     let _ = FillRect(di.hDC, &di.rcItem, fundo);
     let cor = if primario { COLORREF(0x00C98A1B) } else { COLORREF(0x004A3826) };

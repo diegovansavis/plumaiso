@@ -9,6 +9,7 @@ pub enum Acao {
     Manter,
     Desativar,
     Remover,
+    Ativar,
 }
 
 impl Acao {
@@ -17,6 +18,7 @@ impl Acao {
             Acao::Manter => "Manter",
             Acao::Desativar => "Desativar",
             Acao::Remover => "Remover",
+            Acao::Ativar => "Ativar",
         }
     }
     pub fn proxima(self, permite_remover: bool) -> Acao {
@@ -36,6 +38,7 @@ pub enum Categoria {
     Pacote,
     Servico,
     Ajuste,
+    Comparacao,
 }
 
 impl Categoria {
@@ -47,6 +50,7 @@ impl Categoria {
             Categoria::Pacote => "Pacotes",
             Categoria::Servico => "Serviços",
             Categoria::Ajuste => "Ajustes",
+            Categoria::Comparacao => "Comparação",
         }
     }
 }
@@ -59,6 +63,10 @@ pub struct Item {
     pub risco: String,
     pub acao: Acao,
     pub permite_remover: bool,
+    #[serde(default)]
+    pub estado: String,
+    #[serde(default)]
+    pub alvo: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -131,12 +139,14 @@ impl Plano {
     pub fn resumo(&self) -> String {
         let p = self.pendentes();
         let rem = p.iter().filter(|i| i.acao == Acao::Remover).count();
-        let des = p.len() - rem;
+        let ati = p.iter().filter(|i| i.acao == Acao::Ativar).count();
+        let des = p.len() - rem - ati;
         format!(
-            "{} alteração(ões) pendente(s): {} remover, {} desativar. Índice {}.{}",
+            "{} alteração(ões) pendente(s): {} remover, {} desativar, {} ativar. Índice {}.{}",
             p.len(),
             rem,
             des,
+            ati,
             self.indice,
             if self.manter_so_indice { " Só este índice na ISO nova." } else { "" }
         )
@@ -226,6 +236,8 @@ pub fn ler_apps(saida: &str) -> Vec<Item> {
             nome,
             acao: Acao::Manter,
             permite_remover: true,
+            estado: "Instalado".into(),
+            alvo: String::new(),
         });
     }
     out
@@ -248,6 +260,8 @@ pub fn ler_recursos(saida: &str) -> Vec<Item> {
                     nome: std::mem::take(&mut nome),
                     acao: Acao::Manter,
                     permite_remover: false,
+                    estado: v.trim().to_string(),
+                    alvo: String::new(),
                 });
             }
         }
@@ -271,6 +285,8 @@ pub fn ler_capacidades(saida: &str) -> Vec<Item> {
                     nome: std::mem::take(&mut nome),
                     acao: Acao::Manter,
                     permite_remover: true,
+                    estado: v.trim().to_string(),
+                    alvo: String::new(),
                 });
             }
         }
@@ -293,6 +309,8 @@ pub fn ler_pacotes(saida: &str) -> Vec<Item> {
             nome: id,
             acao: Acao::Manter,
             permite_remover: true,
+            estado: pega(&c, &["state", "estado"]),
+            alvo: String::new(),
         });
     }
     out
@@ -326,6 +344,8 @@ pub fn ler_servicos(saida: &str) -> Vec<Item> {
                 nome,
                 acao: Acao::Manter,
                 permite_remover: false,
+                estado: modo.to_string(),
+                alvo: start.to_string(),
             })
         })
         .collect()
@@ -362,6 +382,8 @@ pub fn ajustes_padrao() -> Vec<Item> {
             },
             acao: Acao::Manter,
             permite_remover: false,
+            estado: "Padrão do Windows".into(),
+            alvo: String::new(),
         })
         .collect()
 }
@@ -469,6 +491,19 @@ pub fn script_exportacao(plano: &Plano, iso_origem: &str, iso_destino: &str, tra
                 ps_esc(&item.nome), ps_esc(&item.nome)
             )),
             (Categoria::Ajuste, Acao::Desativar) => passos.push_str(&ajuste_ps(&item.nome)),
+            (Categoria::Recurso, Acao::Ativar) => passos.push_str(&format!(
+                "Passo 'Ativar recurso {}' {{ dism /Image:$mount /Enable-Feature /FeatureName:'{}' /All /NoRestart }}\n",
+                ps_esc(&item.nome), ps_esc(&item.nome)
+            )),
+            (Categoria::Capacidade, Acao::Ativar) => passos.push_str(&format!(
+                "Passo 'Ativar componente {}' {{ dism /Image:$mount /Add-Capability /CapabilityName:'{}' }}\n",
+                ps_esc(&item.nome), ps_esc(&item.nome)
+            )),
+            (Categoria::Servico, Acao::Ativar) => passos.push_str(&format!(
+                "Passo 'Ajustar servico {}' {{ reg add \"HKLM\\PlumaSYSTEM\\ControlSet001\\Services\\{}\" /v Start /t REG_DWORD /d {} /f }}\n",
+                ps_esc(&item.nome), ps_esc(&item.nome),
+                if item.alvo.is_empty() { "2" } else { item.alvo.as_str() }
+            )),
             _ => {}
         }
     }
@@ -651,6 +686,299 @@ fn ajuste_ps(nome: &str) -> String {
     s
 }
 
+/// Foto de uma ISO lida somente leitura: indices, itens com estado real,
+/// arquivos da ISO (autounattend, OEM) e valores de registro conhecidos.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Foto {
+    pub indices: Vec<Indice>,
+    pub itens: Vec<Item>,
+    pub arquivos: Vec<String>,
+    pub registro: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum TipoDiferenca {
+    Removido,
+    Desativado,
+    Ativado,
+    Modificado,
+    Adicionado,
+}
+
+impl TipoDiferenca {
+    pub fn rotulo(self) -> &'static str {
+        match self {
+            TipoDiferenca::Removido => "REMOVIDO",
+            TipoDiferenca::Desativado => "DESATIVADO",
+            TipoDiferenca::Ativado => "ATIVADO",
+            TipoDiferenca::Modificado => "MODIFICADO",
+            TipoDiferenca::Adicionado => "ADICIONADO",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Diferenca {
+    pub tipo: TipoDiferenca,
+    pub categoria: Categoria,
+    pub nome: String,
+    pub original: String,
+    pub modificada: String,
+    pub acao: Acao,
+    pub alvo: String,
+}
+
+fn chave_item(item: &Item) -> String {
+    let base = match item.categoria {
+        // Pacote provisionado muda versao/arquitetura: familia e a identidade.
+        Categoria::Aplicativo => item.detalhe.split('_').next().unwrap_or(&item.nome).to_string(),
+        // Capacidade/pacote: tira versao depois de ~ ou do ultimo bloco numerico.
+        Categoria::Capacidade | Categoria::Pacote => item
+            .nome
+            .split('~')
+            .next()
+            .unwrap_or(&item.nome)
+            .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+            .trim_end_matches(|c: char| c == '-' || c == '_')
+            .to_string(),
+        _ => item.nome.clone(),
+    };
+    format!("{:?}|{}", item.categoria, base.to_lowercase())
+}
+
+fn habilitado(estado: &str) -> Option<bool> {
+    let e = estado.to_lowercase();
+    if e.contains("disabled") || e.contains("desabilitado") || e.contains("desativado")
+        || e.contains("not present") || e.contains("não presente") || e.contains("nao presente")
+        || e.contains("removed") || e.contains("removido")
+    {
+        Some(false)
+    } else if e.contains("enabled") || e.contains("habilitado") || e.contains("ativado")
+        || e == "automático" || e == "automatico" || e == "boot" || e == "sistema"
+        || e.contains("installed") || e.contains("instalado")
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Compara a ISO original (tudo como a Microsoft entregou) com a ISO
+/// modificada e lista o que foi removido, desativado, ativado ou mudado,
+/// ja com a acao para repetir a mesma mudanca numa ISO original nova.
+pub fn comparar(original: &Foto, modificada: &Foto) -> Vec<Diferenca> {
+    use std::collections::HashMap;
+    let mut difs = Vec::new();
+    // Edicoes: indice que sumiu = edicao removida.
+    for ind in &original.indices {
+        if !modificada.indices.iter().any(|i| i.nome.eq_ignore_ascii_case(&ind.nome)) {
+            difs.push(Diferenca {
+                tipo: TipoDiferenca::Removido,
+                categoria: Categoria::Comparacao,
+                nome: format!("Edição {}", ind.nome),
+                original: format!("Índice {} presente", ind.numero),
+                modificada: "Não está na ISO modificada".into(),
+                acao: Acao::Manter,
+                alvo: String::new(),
+            });
+        }
+    }
+    let mapa_mod: HashMap<String, &Item> = modificada
+        .itens
+        .iter()
+        .filter(|i| i.categoria != Categoria::Ajuste)
+        .map(|i| (chave_item(i), i))
+        .collect();
+    let mapa_orig: HashMap<String, &Item> = original
+        .itens
+        .iter()
+        .filter(|i| i.categoria != Categoria::Ajuste)
+        .map(|i| (chave_item(i), i))
+        .collect();
+    for item in original.itens.iter().filter(|i| i.categoria != Categoria::Ajuste) {
+        match mapa_mod.get(&chave_item(item)) {
+            None => difs.push(Diferenca {
+                tipo: TipoDiferenca::Removido,
+                categoria: item.categoria,
+                nome: item.nome.clone(),
+                original: item.estado.clone(),
+                modificada: "Não está na ISO modificada".into(),
+                acao: if item.permite_remover { Acao::Remover } else { Acao::Desativar },
+                alvo: item.alvo.clone(),
+            }),
+            Some(m) => {
+                if item.estado.eq_ignore_ascii_case(&m.estado) {
+                    continue;
+                }
+                let (tipo, acao) = match (habilitado(&item.estado), habilitado(&m.estado)) {
+                    (Some(true), Some(false)) => (TipoDiferenca::Desativado, Acao::Desativar),
+                    (Some(false), Some(true)) => (TipoDiferenca::Ativado, Acao::Ativar),
+                    _ => (TipoDiferenca::Modificado, Acao::Ativar),
+                };
+                difs.push(Diferenca {
+                    tipo,
+                    categoria: item.categoria,
+                    nome: item.nome.clone(),
+                    original: item.estado.clone(),
+                    modificada: m.estado.clone(),
+                    acao,
+                    alvo: m.alvo.clone(),
+                });
+            }
+        }
+    }
+    for item in modificada.itens.iter().filter(|i| i.categoria != Categoria::Ajuste) {
+        if !mapa_orig.contains_key(&chave_item(item)) {
+            difs.push(Diferenca {
+                tipo: TipoDiferenca::Adicionado,
+                categoria: item.categoria,
+                nome: item.nome.clone(),
+                original: "Não estava na ISO original".into(),
+                modificada: item.estado.clone(),
+                acao: Acao::Manter,
+                alvo: item.alvo.clone(),
+            });
+        }
+    }
+    // Registro conhecido: valor diferente ou que so existe na modificada.
+    let reg_mod: HashMap<&str, &str> = modificada.registro.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let reg_orig: HashMap<&str, &str> = original.registro.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    for (nome, valor_mod) in &modificada.registro {
+        let valor_orig = reg_orig.get(nome.as_str()).copied().unwrap_or("(sem valor)");
+        if valor_orig != valor_mod.as_str() {
+            difs.push(Diferenca {
+                tipo: TipoDiferenca::Modificado,
+                categoria: Categoria::Ajuste,
+                nome: nome.clone(),
+                original: valor_orig.to_string(),
+                modificada: valor_mod.clone(),
+                acao: Acao::Desativar,
+                alvo: valor_mod.clone(),
+            });
+        }
+    }
+    let _ = reg_mod;
+    // Arquivos da ISO: instalacao automatica e pasta OEM.
+    for arq in &modificada.arquivos {
+        if !original.arquivos.iter().any(|a| a.eq_ignore_ascii_case(arq)) {
+            difs.push(Diferenca {
+                tipo: TipoDiferenca::Adicionado,
+                categoria: Categoria::Comparacao,
+                nome: arq.clone(),
+                original: "Não estava na ISO original".into(),
+                modificada: "Presente na ISO modificada".into(),
+                acao: Acao::Manter,
+                alvo: String::new(),
+            });
+        }
+    }
+    difs
+}
+
+impl Diferenca {
+    pub fn para_item(&self) -> Item {
+        Item {
+            categoria: Categoria::Comparacao,
+            nome: format!("[{}] {}", self.tipo.rotulo(), self.nome),
+            detalhe: format!(
+                "{}: original = {} | modificada = {}",
+                self.categoria.rotulo(),
+                self.original,
+                self.modificada
+            ),
+            risco: risco(self.categoria, &self.nome),
+            acao: self.acao,
+            permite_remover: self.acao == Acao::Remover,
+            estado: self.modificada.clone(),
+            alvo: self.alvo.clone(),
+        }
+    }
+}
+
+/// Aplica as diferencas no plano da ISO original: cada item original
+/// recebe a acao que repete a mudanca da ISO modificada.
+pub fn aplicar_diferencas(plano: &mut Plano, original: &Foto, modificada: &Foto, difs: &[Diferenca]) {
+    use std::collections::HashMap;
+    let por_chave: HashMap<String, &Diferenca> = difs
+        .iter()
+        .map(|d| (format!("{:?}|{}", d.categoria, d.nome.to_lowercase()), d))
+        .collect();
+    // Itens reais da original viram a lista editavel (sem ajustes genericos).
+    plano.itens = original
+        .itens
+        .iter()
+        .filter(|i| i.categoria != Categoria::Ajuste)
+        .cloned()
+        .collect();
+    for item in plano.itens.iter_mut() {
+        let chave = format!("{:?}|{}", item.categoria, item.nome.to_lowercase());
+        if let Some(d) = por_chave.get(&chave) {
+            item.acao = d.acao;
+            if !d.alvo.is_empty() {
+                item.alvo = d.alvo.clone();
+            }
+        }
+    }
+    // Ajustes de registro conhecidos entram como itens de ajuste marcados.
+    let mut ajustes = ajustes_padrao();
+    for ajuste in ajustes.iter_mut() {
+        if difs.iter().any(|d| d.categoria == Categoria::Ajuste
+            && ajuste.detalhe.to_lowercase().contains(&d.nome.to_lowercase().split('=').next().unwrap_or("").trim().to_lowercase())
+            && !d.nome.is_empty())
+        {
+            ajuste.acao = Acao::Desativar;
+        }
+    }
+    plano.itens.extend(ajustes);
+    // Edicao: manter so a que sobrou na modificada, se for uma so.
+    if modificada.indices.len() == 1 {
+        if let Some(ind) = original.indices.iter().find(|i| i.nome.eq_ignore_ascii_case(&modificada.indices[0].nome)) {
+            plano.indice = ind.numero;
+            plano.manter_so_indice = true;
+        }
+    }
+    // OEM e instalacao automatica detectados na modificada.
+    if modificada.arquivos.iter().any(|a| a.to_lowercase().contains("$oem$")) {
+        plano.usar_script_diego = true;
+    }
+    if modificada.arquivos.iter().any(|a| a.to_lowercase().ends_with("autounattend.xml")) {
+        plano.automatica.ativa = true;
+    }
+}
+
+/// Sondas de registro offline: (rotulo, hive, caminho, valor).
+/// A leitura e somente leitura; nenhum valor e gravado na ISO lida.
+pub fn sondas_registro() -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
+    vec![
+        ("AllowTelemetry", "SOFTWARE", r"Policies\Microsoft\Windows\DataCollection", "AllowTelemetry"),
+        ("TurnOffWindowsCopilot", "SOFTWARE", r"Policies\Microsoft\Windows\WindowsCopilot", "TurnOffWindowsCopilot"),
+        ("DisableFileSyncNGSC", "SOFTWARE", r"Policies\Microsoft\Windows\OneDrive", "DisableFileSyncNGSC"),
+        ("PreventDeviceEncryption", "SYSTEM", r"ControlSet001\Control\BitLocker", "PreventDeviceEncryption"),
+        ("AllowGameDVR", "SOFTWARE", r"Policies\Microsoft\Windows\GameDVR", "AllowGameDVR"),
+        ("DisableWindowsConsumerFeatures", "SOFTWARE", r"Policies\Microsoft\Windows\CloudContent", "DisableWindowsConsumerFeatures"),
+        ("AllowNewsAndInterests", "SOFTWARE", r"Policies\Microsoft\Dsh", "AllowNewsAndInterests"),
+        ("ConsentPromptBehaviorAdmin", "SOFTWARE", r"Microsoft\Windows\CurrentVersion\Policies\System", "ConsentPromptBehaviorAdmin"),
+        ("AppsUseLightTheme", "DEFAULT", r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme"),
+        ("EnableTransparency", "DEFAULT", r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency"),
+        ("HideFileExt", "DEFAULT", r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "HideFileExt"),
+        ("Hidden", "DEFAULT", r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "Hidden"),
+        ("BypassNRO", "SYSTEM", r"Setup\LabConfig", "BypassTPMCheck"),
+    ]
+}
+
+pub fn ler_registro(saida: &str) -> Vec<(String, String)> {
+    saida
+        .lines()
+        .filter_map(|l| l.split_once('|'))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .filter(|(k, _)| !k.is_empty())
+        .collect()
+}
+
+pub fn ler_arquivos(saida: &str) -> Vec<String> {
+    saida.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+}
+
 #[cfg(test)]
 mod testes {
     use super::*;
@@ -704,5 +1032,37 @@ mod testes {
         assert!(x.contains("FirstLogonCommands"));
         assert!(x.contains("WMIConfig"));
         assert!(!x.contains("WMICrusive"));
+    }
+
+    #[test]
+    fn comparar_original_modificada() {
+        let mut orig = Foto::default();
+        orig.indices = vec![
+            Indice { numero: 1, nome: "Windows 11 Home".into(), ..Default::default() },
+            Indice { numero: 6, nome: "Windows 11 Pro".into(), ..Default::default() },
+        ];
+        orig.itens = ler_apps("DisplayName : Microsoft.BingNews\nPackageName : Microsoft.BingNews_1.0_neutral_~_x\n");
+        orig.itens.extend(ler_recursos("Feature Name : SMB1Protocol\nState : Disabled\nFeature Name : MediaPlayback\nState : Enabled\n"));
+        orig.itens.extend(ler_servicos("SysMain|2|Superfetch\nWSearch|2|Busca\n"));
+        orig.registro = vec![("AllowTelemetry".into(), "(sem valor)".into())];
+        let mut modi = Foto::default();
+        modi.indices = vec![Indice { numero: 1, nome: "Windows 11 Pro".into(), ..Default::default() }];
+        modi.itens = ler_recursos("Feature Name : SMB1Protocol\nState : Enabled\nFeature Name : MediaPlayback\nState : Disabled\n");
+        modi.itens.extend(ler_servicos("SysMain|4|Superfetch\nWSearch|3|Busca\n"));
+        modi.registro = vec![("AllowTelemetry".into(), "0".into())];
+        modi.arquivos = vec!["autounattend.xml".into(), "sources\\$OEM$\\$$\\Setup\\Scripts\\Instalar.ps1".into()];
+        let difs = comparar(&orig, &modi);
+        assert!(difs.iter().any(|d| d.tipo == TipoDiferenca::Removido && d.nome.contains("BingNews") && d.acao == Acao::Remover));
+        assert!(difs.iter().any(|d| d.tipo == TipoDiferenca::Ativado && d.nome == "SMB1Protocol"));
+        assert!(difs.iter().any(|d| d.tipo == TipoDiferenca::Desativado && d.nome == "SysMain"));
+        assert!(difs.iter().any(|d| d.tipo == TipoDiferenca::Modificado && d.nome == "WSearch"));
+        assert!(difs.iter().any(|d| d.nome == "AllowTelemetry"));
+        assert!(difs.iter().any(|d| d.nome == "autounattend.xml"));
+        let mut plano = Plano::default();
+        aplicar_diferencas(&mut plano, &orig, &modi, &difs);
+        assert_eq!(plano.indice, 6);
+        assert!(plano.automatica.ativa && plano.usar_script_diego);
+        assert!(plano.itens.iter().any(|i| i.nome.contains("BingNews") && i.acao == Acao::Remover));
+        assert!(plano.itens.iter().any(|i| i.nome == "SMB1Protocol" && i.acao == Acao::Ativar));
     }
 }
