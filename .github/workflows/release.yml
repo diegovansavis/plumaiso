@@ -1,0 +1,146 @@
+name: Publicar release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ler versao do Cargo.toml
+        id: ver
+        shell: pwsh
+        run: |
+          $toml = Get-Content Cargo.toml -Raw
+          if ($toml -match '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') { $ver = $Matches[1] } else { throw "Versao nao encontrada no Cargo.toml" }
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "Versao: $ver"
+
+      - name: Verificar se a release ja existe
+        id: check
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "v${{ steps.ver.outputs.version }}" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release v${{ steps.ver.outputs.version }} ja existe; nada a fazer."
+            "exists=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "exists=false" >> $env:GITHUB_OUTPUT
+          }
+          exit 0
+
+      - name: Instalar Rust (target GNU)
+        if: steps.check.outputs.exists == 'false'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Instalar MSYS2 (gcc/windres para o target GNU)
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          choco install msys2 -y --no-progress
+          $bash = 'C:\tools\msys64\usr\bin\bash.exe'
+          if (-not (Test-Path $bash)) { $bash = 'C:\msys64\usr\bin\bash.exe' }
+          & $bash -lc "pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-gcc"
+          if ($LASTEXITCODE -ne 0) { throw "pacman falhou ($LASTEXITCODE)" }
+
+      - name: Restaurar icone PlumaISO
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          foreach ($name in @('app.ico', 'app.png')) {
+            $b64 = Get-Content "Assets\$name.b64" -Raw
+            [IO.File]::WriteAllBytes("Assets\$name", [Convert]::FromBase64String($b64))
+          }
+
+      - name: Compilar release
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $msys = 'C:\tools\msys64\ucrt64\bin'
+          if (-not (Test-Path $msys)) { $msys = 'C:\msys64\ucrt64\bin' }
+          $env:PATH = "$msys;$env:PATH"
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo test falhou ($LASTEXITCODE)" }
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo build falhou ($LASTEXITCODE)" }
+
+      - name: Preparar arquivos e manifest.json
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          New-Item -ItemType Directory -Force 'Installer\publish' | Out-Null
+          Copy-Item 'target\release\plumaiso.exe' 'Installer\publish\plumaiso.exe' -Force
+
+          $baseUrl = "https://github.com/${{ github.repository }}/releases/download/v$ver"
+          $files = @()
+          foreach ($name in @('plumaiso.exe')) {
+            $p = "Installer\publish\$name"
+            $sz = (Get-Item $p).Length
+            $hash = (Get-FileHash $p -Algorithm SHA256).Hash.ToLower()
+            $files += [ordered]@{ name = $name; size = $sz; sha256 = $hash; url = "$baseUrl/$name" }
+          }
+          $notes = ''
+          if (Test-Path 'Installer\release-notes.md') {
+            $notes = (Get-Content 'Installer\release-notes.md' -Raw -Encoding UTF8).Trim()
+          }
+          if (-not $notes) { throw 'release-notes.md vazio: o aviso de atualizacao precisa das notas numeradas' }
+          $manifest = [ordered]@{ version = $ver; exe = 'plumaiso.exe'; notes = $notes; files = $files }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content 'Installer\publish\manifest.json' -Encoding UTF8
+
+      - name: Instalador pequeno (compila uma vez, depois reaproveita)
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          New-Item -ItemType Directory -Force 'Installer\Output' | Out-Null
+          $prev = gh release list --limit 20 --json tagName --jq '[.[] | select(.tagName != "v' + $ver + '")][0].tagName'
+          $reusado = $false
+          if ($prev) {
+            gh release download $prev --pattern 'PlumaISO-Setup.exe' --dir 'Installer\Output' --clobber
+            if ($LASTEXITCODE -eq 0 -and (Test-Path 'Installer\Output\PlumaISO-Setup.exe')) { $reusado = $true }
+          }
+          if (-not $reusado) {
+            choco install innosetup -y --no-progress
+            $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+            & $iscc "/DMyAppVersion=$ver" 'Installer\PlumaISO.iss'
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup falhou ($LASTEXITCODE)" }
+            Copy-Item "Installer\Output\PlumaISO-Setup-$ver.exe" 'Installer\Output\PlumaISO-Setup.exe' -Force
+          }
+          Copy-Item 'Installer\Output\PlumaISO-Setup.exe' "Installer\Output\PlumaISO-Setup-$ver.exe" -Force
+
+      - name: Criar release no GitHub
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $notes = 'Installer/release-notes.md'
+          if (-not (Test-Path $notes)) {
+            "PlumaISO $ver" | Set-Content $notes -Encoding UTF8
+          }
+          gh release create "v$ver" `
+            "Installer\Output\PlumaISO-Setup.exe" `
+            "Installer\Output\PlumaISO-Setup-$ver.exe" `
+            "Installer\publish\plumaiso.exe" `
+            "Installer\publish\manifest.json" `
+            --title "PlumaISO $ver" --notes-file $notes
+          if ($LASTEXITCODE -ne 0) { throw "gh release create falhou ($LASTEXITCODE)" }
