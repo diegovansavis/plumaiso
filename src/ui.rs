@@ -2,6 +2,7 @@ use crate::iso_engine::{
     build_custom_iso, find_oscdimg, inspect_iso_readonly, is_running_as_admin, restart_as_admin,
     MountTracker,
 };
+use crate::updater::{self, UpdateSlot};
 use crate::models::{BuildConfig, IsoInspection, MainTab, RiskLevel, ToggleOption};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
 use std::sync::{Arc, Mutex};
@@ -37,6 +38,8 @@ pub struct PlumaIsoApp {
     pub worker: Arc<Mutex<WorkerState>>,
     pub mount_tracker: Arc<Mutex<MountTracker>>,
     pub header_logo: Option<egui::TextureHandle>,
+    pub update_slot: UpdateSlot,
+    pub update_error: Option<String>,
 }
 
 impl PlumaIsoApp {
@@ -60,6 +63,8 @@ impl PlumaIsoApp {
             worker: Arc::new(Mutex::new(WorkerState::default())),
             mount_tracker,
             header_logo,
+            update_slot: { let slot: UpdateSlot = Arc::new(Mutex::new(None)); updater::spawn_checker(Arc::clone(&slot), cc.egui_ctx.clone()); slot },
+            update_error: None,
         }
     }
 
@@ -150,6 +155,33 @@ impl PlumaIsoApp {
 
 impl eframe::App for PlumaIsoApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Atualização obrigatória, sem Depois: bloqueia até atualizar
+        let pending = self.update_slot.lock().ok().and_then(|s| s.clone());
+        if let Some(info) = pending {
+            let busy = self.worker.lock().map(|w| w.busy).unwrap_or(false);
+            if !busy {
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(BG_DARK)).show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(180.0);
+                        ui.label(RichText::new("Nova versão do PlumaISO").size(26.0).strong().color(TEXT_MAIN));
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(format!("Versão {} disponível. Atualize para continuar.", info.version)).size(15.0).color(TEXT_MUTED));
+                        ui.add_space(24.0);
+                        if pill_button(ui, "Atualizar agora", ACCENT_BLUE, 220.0).clicked() {
+                            match updater::apply(&info) {
+                                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                                Err(e) => self.update_error = Some(e),
+                            }
+                        }
+                        if let Some(err) = &self.update_error {
+                            ui.add_space(14.0);
+                            ui.label(RichText::new(err.clone()).size(13.0).color(RED_DANGER));
+                        }
+                    });
+                });
+                return;
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
             if let Ok(mut tracker) = self.mount_tracker.lock() {
                 tracker.dismount_all();

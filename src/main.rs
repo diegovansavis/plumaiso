@@ -4,6 +4,7 @@ mod iso_engine;
 mod models;
 mod script_gen;
 mod ui;
+mod updater;
 
 use iso_engine::MountTracker;
 use std::sync::{Arc, Mutex};
