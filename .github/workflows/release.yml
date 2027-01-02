@@ -1,0 +1,114 @@
+name: Publicar release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ler versao do Cargo.toml
+        id: ver
+        shell: pwsh
+        run: |
+          $toml = Get-Content Cargo.toml -Raw
+          if ($toml -match '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') { $ver = $Matches[1] } else { throw "Versao nao encontrada" }
+          # versao do Diego: 1.0.0 no Cargo vira 1.0 na release
+          $short = ($ver -split '\.')[0..1] -join '.'
+          if (($ver -split '\.')[2] -ne '0') { $short = $ver }
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "short=$short" >> $env:GITHUB_OUTPUT
+          Write-Host "Versao: $ver ($short)"
+
+      - name: Verificar se a release ja existe
+        id: check
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "v${{ steps.ver.outputs.short }}" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            "exists=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "exists=false" >> $env:GITHUB_OUTPUT
+          }
+          exit 0
+
+      - name: Instalar Rust
+        if: steps.check.outputs.exists == 'false'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Testes e compilacao release
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          cargo test --release
+          if ($LASTEXITCODE -ne 0) { throw "cargo test falhou" }
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) { throw "cargo build falhou" }
+
+      - name: Preparar arquivo e manifest.json
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.short }}"
+          New-Item -ItemType Directory -Force 'Installer\publish' | Out-Null
+          Copy-Item 'target\release\plumaiso.exe' 'Installer\publish\PlumaISO.exe' -Force
+          $p = 'Installer\publish\PlumaISO.exe'
+          $files = @([ordered]@{
+            name = 'PlumaISO.exe'
+            size = (Get-Item $p).Length
+            sha256 = (Get-FileHash $p -Algorithm SHA256).Hash.ToLower()
+            url = "https://github.com/diegovansavis/plumaiso/releases/download/v$ver/PlumaISO.exe"
+          })
+          $manifest = [ordered]@{ version = $ver; exe = 'PlumaISO.exe'; files = $files }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content 'Installer\publish\manifest.json' -Encoding UTF8
+
+      # Instalador pequeno compilado UMA VEZ: reaproveita o da release
+      # anterior; so compila se ainda nao existir nenhum publicado.
+      - name: Reaproveitar ou gerar instalador pequeno
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force 'Installer\Output' | Out-Null
+          gh release download --pattern 'PlumaISO-Setup.exe' --dir 'Installer\Output' --clobber 2>$null
+          if (Test-Path 'Installer\Output\PlumaISO-Setup.exe') {
+            Write-Host "Instalador reaproveitado da release anterior (nao recompila)."
+          } else {
+            $iscc = @('C:\Program Files (x86)\Inno Setup 6\ISCC.exe','C:\Program Files\Inno Setup 6\ISCC.exe') |
+              Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $iscc) {
+              choco install innosetup -y --no-progress
+              $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+            }
+            & $iscc "/DMyAppVersion=${{ steps.ver.outputs.short }}" Installer\PlumaISO.iss
+            if ($LASTEXITCODE -ne 0) { throw "ISCC falhou ($LASTEXITCODE)" }
+          }
+          if (-not (Test-Path 'Installer\Output\PlumaISO-Setup.exe')) { throw "Instalador nao gerado" }
+
+      - name: Criar release no GitHub
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = "${{ steps.ver.outputs.short }}"
+          gh release create "v$ver" `
+            "Installer\Output\PlumaISO-Setup.exe" `
+            "Installer\publish\PlumaISO.exe" `
+            "Installer\publish\manifest.json" `
+            --title "PlumaISO $ver" --notes-file Installer/release-notes.md
+          if ($LASTEXITCODE -ne 0) { throw "gh release create falhou ($LASTEXITCODE)" }
